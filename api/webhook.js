@@ -11,6 +11,11 @@
 
 const crypto = require("crypto");
 
+// ── Retry configuration ─────────────────────────
+const MAX_RETRIES = 3;
+const INITIAL_DELAY_MS = 1000;
+const TIMEOUT_MS = 5000;
+
 // ── Signature verification ──────────────────────
 function verifySignature(body, signature, secret) {
   if (!secret) return true; // skip in dev
@@ -20,11 +25,39 @@ function verifySignature(body, signature, secret) {
   return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 }
 
+// ── Fetch with retry and timeout ───────────────
+async function fetchWithRetry(url, options, retries = MAX_RETRIES) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      return response;
+    } catch (error) {
+      clearTimeout(timeoutId);
+      // Don't retry on success responses (even non-2xx)
+      if (attempt === retries) {
+        console.error(`[webhook] Failed after ${retries + 1} attempts:`, error.message);
+        throw error;
+      }
+      // Exponential backoff: 1s, 2s, 4s
+      const delay = INITIAL_DELAY_MS * Math.pow(2, attempt);
+      console.log(`[webhook] Retry ${attempt + 1}/${retries} after ${delay}ms:`, error.message);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 // ── Notifiers ───────────────────────────────────
 async function postDiscord(content) {
   const url = process.env.DISCORD_WEBHOOK_URL;
   if (!url) return;
-  await fetch(url, {
+  await fetchWithRetry(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
@@ -34,7 +67,7 @@ async function postDiscord(content) {
 async function postSlack(text) {
   const url = process.env.SLACK_WEBHOOK_URL;
   if (!url) return;
-  await fetch(url, {
+  await fetchWithRetry(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
